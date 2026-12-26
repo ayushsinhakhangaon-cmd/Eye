@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>ASCII Eye 3D</title>
+<meta name="claude:search" content="ASCII Eye 3D opens on a spinning galaxy made of 3D characters that break off and assemble a video you pick as live ASCII art on black. An ASCII art video filter.">
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%;overflow:hidden;background:#000;color:#f3e7ff}
+  canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none}
+  #addpic{display:none}
+  #pick,#addpic{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));transform:translateX(-50%);
+        white-space:nowrap;padding:11px 24px;border-radius:999px;border:1px solid #c9a6ff88;background:#14082acc;
+        font:13px ui-monospace,Consolas,monospace;cursor:pointer;z-index:2}
+  input{display:none}
+  #again{position:fixed;top:calc(10px + env(safe-area-inset-top));right:10px;z-index:3;width:30px;height:30px;
+         border-radius:50%;border:1px solid #ffffff44;background:#0008;color:#fff;font-size:16px;cursor:pointer;opacity:.6}
+  #again:hover{opacity:1}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<label id="addpic"><span>Photo nahi mili. Yahan se chuno</span><input id="photo" type="file" accept="image/*"></label>
+<button id="again" title="Restart" aria-label="Restart">&#8635;</button>
+<label id="pick">Video aur photo chuno<input type="file" accept="video/*,image/*" multiple></label>
+<script>
+const $ = s => document.querySelector(s);
+const cv = $('#c');
+const gl = cv.getContext('webgl', {antialias:false, alpha:false});
+if (!gl) $('#pick').textContent = 'WebGL nahi chal raha. Chrome ya Safari use karo.';
+const N = 14000;          /* characters; phone atke to 9000 karo */
+const GALAXY = 3.5;       /* sirf galaxy kitne second dikhe */
+const HOLD = 2.5;         /* video khatam hone ke baad kitne second ruke */
+const FLOW = 2.6;         /* symbols left-right kitni tez chalein (0 = band) */
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(s);
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw gl.getProgramInfoLog(p);
+  return p;
+}
+
+/* ---------- 3D characters: galaxy se toot kar aankh ---------- */
+const chars = program(`
+precision highp float;
+attribute float aI;
+attribute vec4 aRnd;
+uniform sampler2D uTex, uPic;
+uniform float uT, uC, uMix, uMode, uLo, uHi, uLo2, uHi2, uCell, uCell2, uGalR, uFlow;
+uniform mediump float uGlow;
+uniform vec2 uGrid, uGrid2, uSize, uSize2, uView;
+varying vec3 vCol;
+varying float vChar, vA;
+vec3 rx(vec3 p, float a){ return vec3(p.x, cos(a)*p.y - sin(a)*p.z, sin(a)*p.y + cos(a)*p.z); }
+vec3 rz(vec3 p, float a){ return vec3(cos(a)*p.x - sin(a)*p.y, sin(a)*p.x + cos(a)*p.y, p.z); }
+
+/* har symbol apni line mein left ya right chalta hai aur jahan pahunche wahan ka rang leta hai */
+vec2 cellUv(vec2 grid){
+  float i = mod(aI, grid.x * grid.y);
+  float row = floor(i / grid.x);
+  float dir = mod(row, 2.) < .5 ? 1. : -1.;
+  return vec2(fract((mod(i, grid.x) + .5 + dir * uT * uFlow) / grid.x), (row + .5) / grid.y);
+}
+void shade(vec3 col, float lo, float hi, out vec3 c, out float l){
+  l = clamp((dot(col, vec3(.299,.587,.114)) - lo) / max(hi - lo, .05), 0., 1.);
+  c = col * (.75 + l * .85) * 1.18 + .03;
+}
+
+void main(){
+  /* galaxy */
+  float r = pow(aRnd.x, .8);
+  float arm = floor(aRnd.y * 3.) * 2.0944;
+  float spread = (aRnd.z - .5) * abs(aRnd.z - .5) * 4.;
+  float th = arm + r * 4.2 + spread * (.9 - r * .4) + uT * (.22 / (r + .3));
+  vec3 gal = vec3(cos(th) * r, (aRnd.w - .5) * .16 * exp(-r * 2.), sin(th) * r);
+  gal = rz(rx(gal, -.62), -.22) * uGalR;
+  vec3 gcol = mix(vec3(1., .9, .66), vec3(.55, .95, .9), smoothstep(.15, .9, r)) * (1. - r * .45);
+
+  /* video wali jagah */
+  vec2 uv = cellUv(uGrid);
+  vec3 c; float l;
+  shade(texture2D(uTex, uv).rgb, uLo, uHi, c, l);
+  vec3 home = vec3((uv.x - .5) * uSize.x, (.5 - uv.y) * uSize.y, -(l - .4) * .07);
+  float cell = uCell;
+
+  /* galaxy -> video */
+  float f = clamp((uC - aRnd.w * 2.4 - (1. - uv.y) * .6) / 1.8, 0., 1.);
+  float e = f * f * (3. - 2. * f);
+  vec3 mid = mix(gal, home, .5) + vec3((aRnd.y - .5) * .9, (aRnd.z - .5) * .5, -.5 - aRnd.x * .4);
+  vec3 p = mix(mix(gal, mid, e), mix(mid, home, e), e);
+  vec3 color = mix(gcol, c, smoothstep(.25, .95, f));
+  float shape = mix(aRnd.z * aRnd.z * 7., l * 7., step(.6, f));
+
+  /* video -> pic.jpeg */
+  if (uMix > 0.) {
+    vec2 uv2 = cellUv(uGrid2);
+    vec3 c2; float l2;
+    shade(texture2D(uPic, uv2).rgb, uLo2, uHi2, c2, l2);
+    vec3 home2 = vec3((uv2.x - .5) * uSize2.x, (.5 - uv2.y) * uSize2.y, -(l2 - .4) * .07);
+    float g = clamp(uMix * 1.6 - aRnd.w * .35 - uv2.x * .25, 0., 1.);
+    g = g * g * (3. - 2. * g);
+    float hop = sin(g * 3.14159);
+    p = mix(p, home2, g);
+    p.z -= hop * (.25 + aRnd.x * .45);
+    p.x += hop * (aRnd.y - .5) * .25;
+    color = mix(color, c2, g);
+    shape = mix(shape, l2 * 7., step(.5, g));
+    cell = mix(cell, uCell2, g);
+  }
+
+  vCol = color;
+  vChar = floor(shape + .5);
+  vA = 1.;
+  float sizeMul = mix(.55 + pow(aRnd.w, 6.) * 1.5, 1., smoothstep(.5, 1., f));
+  if (uMode > .5) {            /* shuru wali galaxy, video bante hi gayab */
+    p = gal;
+    vCol = gcol;
+    vChar = floor(aRnd.z * aRnd.z * 7. + .5);
+    vA = 1. - smoothstep(1.5, 3.8, uC);
+    sizeMul = .6 + pow(aRnd.w, 6.) * 1.6;
+  }
+  float D = 3., w = D + p.z;
+  gl_Position = vec4(p.xy * D / (uView * .5), (w - D) * .25 * w, w);
+  gl_PointSize = max(1.5, mix(cell, max(cell, 9.), 1. - smoothstep(.5, 1., f)) * D / w * sizeMul * (1. + uGlow * 1.3));
+  if (uMode > .5) gl_PointSize = max(1.5, max(cell, 9.) * D / w * sizeMul * (1. + uGlow * 1.3));
+}`, `
+precision mediump float;
+uniform sampler2D uFont;
+uniform mediump float uGlow;
+varying vec3 vCol;
+varying float vChar, vA;
+void main(){
+  if (vA < .03) discard;
+  if (uGlow > .5) {
+    float g = max(0., 1. - length(gl_PointCoord - .5) * 2.);
+    gl_FragColor = vec4(vCol * g * g * .07 * vA, 1.);
+    return;
+  }
+  vec2 m = texture2D(uFont, vec2((vChar + gl_PointCoord.x) / 8., gl_PointCoord.y)).rg;
+  if (m.g < .35) discard;           /* g = symbol ki shakl, r = 3D roshni */
+  gl_FragColor = vec4(vCol * (m.r * 1.45) * vA, 1.);
+}`);
+
+function makeTexture(unit, src) {
+  const t = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  for (const [k, v] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
+                        [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR]])
+    gl.texParameteri(gl.TEXTURE_2D, k, v);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+  return t;
+}
+const font = document.createElement('canvas');
+font.width = 1024; font.height = 128;
+const fx = font.getContext('2d');
+fx.fillStyle = '#000'; fx.fillRect(0, 0, 1024, 128);
+fx.textAlign = 'center'; fx.textBaseline = 'middle'; fx.font = '900 104px monospace';
+[...'.:+*xo0@'].forEach((ch, i) => {
+  const x = i * 128 + 60, y = 62;
+  /* r channel = roshni, g channel = shakl */
+  for (let k = 12; k > 0; k--) { const s = 70 + (12 - k) * 5; fx.fillStyle = `rgb(${s},255,0)`; fx.fillText(ch, x + k * .8, y + k); }
+  const light = fx.createLinearGradient(x - 40, y - 50, x + 40, y + 50);
+  light.addColorStop(0, 'rgb(255,255,0)'); light.addColorStop(.5, 'rgb(205,255,0)'); light.addColorStop(1, 'rgb(150,255,0)');
+  fx.fillStyle = light; fx.fillText(ch, x, y);
+});
+makeTexture(1, font);
+
+const quiet = () => {};
+/* video aur pic dono ka apna chhota canvas aur texture */
+function layer(unit) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 2;
+  return {unit, canvas, ctx: canvas.getContext('2d', {willReadFrequently:true}), tex: makeTexture(unit, canvas),
+          el: null, aspect: 1.6, cols: 2, rows: 2, lo: 0, hi: 1};
+}
+const film = layer(0), pic = layer(2);
+
+const data = new Float32Array(N * 5);
+for (let i = 0; i < N; i++) {
+  data[i*5] = i;
+  for (let k = 1; k < 5; k++) data[i*5 + k] = Math.random();
+}
+const mesh = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, mesh);
+gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+let video = null, t0 = null, endedAt = null, count = 0;
+let opened = performance.now();
+const now = () => window.FIXED_T ?? (performance.now() - opened) / 1000;
+
+function grab(m, first) {
+  m.ctx.globalAlpha = first ? 1 : .6;          /* pichle frame se milao: jhilmil nahi */
+  m.ctx.drawImage(m.el, 0, 0, m.canvas.width, m.canvas.height);
+  if (first || count % 30 === 0) {
+    const d = m.ctx.getImageData(0, 0, m.canvas.width, m.canvas.height).data, v = [];
+    for (let i = 0; i < d.length; i += 64) v.push((d[i]*.299 + d[i+1]*.587 + d[i+2]*.114) / 255);
+    v.sort((a, b) => a - b);
+    const a = v[Math.floor(v.length * .02)], b = v[Math.floor(v.length * .98)];
+    if (first) { m.lo = a; m.hi = b; } else { m.lo += (a - m.lo) * .1; m.hi += (b - m.hi) * .1; }
+  }
+  gl.activeTexture(gl.TEXTURE0 + m.unit);
+  gl.bindTexture(gl.TEXTURE_2D, m.tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, m.canvas);
+}
+
+function setMedia(m, el, w, h) {
+  m.aspect = w / h;
+  m.cols = Math.floor(Math.sqrt(N * m.aspect)); m.rows = Math.floor(N / m.cols);
+  m.canvas.width = m.cols * 2; m.canvas.height = m.rows * 2;
+  m.el = el;
+  grab(m, true);
+  if (m === film) { t0 = Math.max(GALAXY, now() + .4); endedAt = null; $('#pick').style.display = 'none'; }
+}
+
+const complain = () => { $('#pick').firstChild.textContent = 'Ye file nahi chali. MP4 / JPG chuno'; };
+
+function loadVideo(url, onError) {
+  const v = document.createElement('video');
+  v.muted = v.playsInline = true;
+  v.loop = false;                              /* video sirf ek baar */
+  v.preload = 'auto';
+  v.onloadeddata = () => { if (video === v) return; video = v; setMedia(film, v, v.videoWidth, v.videoHeight); };
+  v.onended = () => endedAt = now();
+  v.onerror = onError;
+  v.src = url;
+  v.load();
+  v.play().then(() => v.pause()).catch(() => {});
+}
+
+function loadImage(url, m, onError) {
+  const img = new Image();
+  img.onload = () => setMedia(m, img, img.naturalWidth, img.naturalHeight);
+  img.onerror = onError;
+  img.src = url;
+}
+
+/* video ke baad wali photo alag se chunne ke liye */
+$('#photo').onchange = e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const img = new Image();
+  img.onload = () => {
+    setMedia(pic, img, img.naturalWidth, img.naturalHeight);
+    if (endedAt !== null) endedAt = now() - HOLD;       /* abhi se badlav shuru */
+  };
+  img.onerror = () => $('#addpic span').textContent = 'Ye photo nahi khuli. JPG ya PNG chuno';
+  img.src = URL.createObjectURL(f);
+};
+
+/* alag-alag naam aazmao: pic.jpeg, pic.jpg, pic.png ... */
+function findPhoto(names) {
+  if (names.length) loadImage(names[0], pic, () => findPhoto(names.slice(1)));
+}
+
+$('#pick input').onchange = e => {
+  const files = [...e.target.files];
+  const movie = files.find(f => f.type.startsWith('video'));
+  const images = files.filter(f => f.type.startsWith('image'));
+  if (movie) loadVideo(URL.createObjectURL(movie), complain);
+  if (images[0]) loadImage(URL.createObjectURL(images[0]), movie ? pic : film, complain);
+};
+
+function restart() {
+  opened = performance.now();
+  endedAt = null;
+  if (video) { video.pause(); video.currentTime = 0; }
+  if (film.el) t0 = GALAXY;
+}
+$('#again').onclick = restart;
+
+/* screen par tap karo = full screen */
+cv.onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+  if (video && video.paused && !video.ended && t0 !== null && now() - t0 > 4.8) video.play().catch(() => {});
+};
+
+/* screen ko poora bharo, par aankhein na katein */
+function fitSize(m, view) {
+  const contain = Math.min(view[0] / m.aspect, view[1]), cover = Math.max(view[0] / m.aspect, view[1]);
+  const h = Math.min(cover, contain * 1.15);
+  return [h * m.aspect, h];
+}
+
+function frame() {
+  requestAnimationFrame(frame);
+  const ratio = Math.min(window.devicePixelRatio || 1, 2);
+  const W = Math.round(cv.clientWidth * ratio), H = Math.round(cv.clientHeight * ratio);
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  gl.viewport(0, 0, W, H);
+  count++;
+  const t = now(), C = t0 === null ? -10 : t - t0, m = Math.min(W, H);
+  if (video) {
+    if (C >= 4.8 && video.paused && !video.ended && endedAt === null) video.play().catch(() => {});
+    if (video.readyState >= 2 && !video.paused) grab(film, false);
+    else if (video.readyState >= 2 && C < 4.8) grab(film, false);
+  } else if (film.el && endedAt === null && C > 9) endedAt = t;   /* sirf photo ho to */
+
+  if (video && video.ended && endedAt === null) endedAt = t;
+  $('#addpic').style.display = video && endedAt !== null && !pic.el ? 'block' : 'none';
+  let mix = 0;
+  if (pic.el && endedAt !== null) mix = Math.min(1, Math.max(0, (t - endedAt - HOLD) / 2.4));
+  if (window.FIXED_MIX !== undefined) mix = window.FIXED_MIX;
+
+  gl.clearColor(0, 0, 0, 1);
+  gl.depthMask(true);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  gl.useProgram(chars);
+  const u = n => gl.getUniformLocation(chars, n);
+  const view = [W / m, H / m];
+  const a = fitSize(film, view), b = fitSize(pic, view);
+  gl.uniform1i(u('uTex'), 0);
+  gl.uniform1i(u('uFont'), 1);
+  gl.uniform1i(u('uPic'), 2);
+  gl.uniform1f(u('uT'), t);
+  gl.uniform1f(u('uC'), C);
+  gl.uniform1f(u('uMix'), mix);
+  gl.uniform1f(u('uLo'), film.lo);
+  gl.uniform1f(u('uHi'), film.hi);
+  gl.uniform1f(u('uLo2'), pic.lo);
+  gl.uniform1f(u('uHi2'), pic.hi);
+  gl.uniform1f(u('uFlow'), FLOW);
+  gl.uniform2f(u('uGrid'), film.el ? film.cols : 150, film.el ? film.rows : 93);
+  gl.uniform2f(u('uGrid2'), pic.cols, pic.rows);
+  gl.uniform2f(u('uSize'), ...a);
+  gl.uniform2f(u('uSize2'), ...b);
+  gl.uniform1f(u('uCell'), a[0] / (film.el ? film.cols : 150) * m * 1.42);
+  gl.uniform1f(u('uCell2'), b[0] / pic.cols * m * 1.42);
+  gl.uniform1f(u('uGalR'), Math.min(view[0], view[1] * 1.3) * .42);
+  gl.uniform2f(u('uView'), ...view);
+
+  const ai = gl.getAttribLocation(chars, 'aI'), ar = gl.getAttribLocation(chars, 'aRnd');
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh);
+  gl.enableVertexAttribArray(ai); gl.vertexAttribPointer(ai, 1, gl.FLOAT, false, 20, 0);
+  gl.enableVertexAttribArray(ar); gl.vertexAttribPointer(ar, 4, gl.FLOAT, false, 20, 4);
+
+  const draw = (mode, glow, n) => {
+    gl.uniform1f(u('uMode'), mode);
+    gl.uniform1f(u('uGlow'), glow);
+    gl.drawArrays(gl.POINTS, 0, n);
+  };
+  gl.enable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
+  draw(0, 0, N);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.depthMask(false);
+  draw(0, 1, N);
+  if (C < 3.8) { draw(1, 0, 4000); draw(1, 1, 4000); }
+}
+requestAnimationFrame(frame);
+
+/* ascii_eye.py se kholne par eye.MP4 aur pic.jpeg apne aap aa jaati hain */
+if (location.protocol.startsWith('http')) {
+  loadVideo('eye.MP4', quiet);
+  findPhoto(['pic.jpeg', 'pic.jpg', 'pic.png', 'pic.JPG', 'pic.JPEG', 'pic.jpeg.jpeg']);
+}
+</script>
+</body>
+</html>
